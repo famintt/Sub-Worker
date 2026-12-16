@@ -1,7 +1,7 @@
 import { handleV2 } from "./v2.js";
 
 /**
- * sub-worker v2.3.3
+ * sub-worker v2.3.4
  *
  * 固定订阅入口 + 多机器自动上报 + WebUI 机器/节点管理 + 客户端格式适配
  *
@@ -24,7 +24,7 @@ import { handleV2 } from "./v2.js";
  * WebUI：GET /ui
  */
 
-const VERSION = "2.3.3";
+const VERSION = "2.3.4";
 const MAX_BODY = 512 * 1024;
 const MAX_NODES = 500;
 const MAX_LINK = 8192;
@@ -32,6 +32,7 @@ const MACHINE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 const B64_CHUNK = 0x6000; // 24576 bytes: multiple of 3 & stack-safe for apply()
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const LINK_PARSE_CACHE = new Map();
 const LINK_PARSE_CACHE_MAX = 2048;
 const LINK_PARSE_CACHE_CHARS_MAX = 512 * 1024;
@@ -346,7 +347,7 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
     <div class="brand">
       <span class="logo"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.2"/><circle cx="5" cy="19" r="2.2"/><circle cx="19" cy="19" r="2.2"/><path d="M12 7.2v4.2M10.3 13.1l-3.5 3.5M13.7 13.1l3.5 3.5"/></svg></span>
       <span class="btitle">sub-worker</span>
-      <span class="ver" id="version">v2.3.3</span>
+      <span class="ver" id="version">v2.3.4</span>
     </div>
     <div class="stats">
       <span class="pill"><b id="stat-machines">0</b> 机器</span>
@@ -1819,8 +1820,7 @@ html[data-theme="dark"] .proto[data-p="OTTER"]{color:#c4b5fd}
 </body>
 </html>`;
 
-export default {
-  async fetch(request, env) {
+async function handleRequest(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
     try { decodeURIComponent(path); }
@@ -1989,6 +1989,24 @@ export default {
     }
 
     return json({ ok: false, error: "not found" }, 404);
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await handleRequest(request, env);
+    } catch (error) {
+      // Binding outages and malformed stored records must not leak stack traces,
+      // credentials or request URLs through the runtime error page.
+      console.error("unhandled request error", error && error.message ? error.message : String(error));
+      try {
+        return new Response(JSON.stringify({ ok: false, error: "internal_error" }), {
+          status: 500,
+          headers: { ...corsHeaders(), "content-type": "application/json; charset=utf-8", "cache-control": "no-store, max-age=0" },
+        });
+      }
+      catch { return new Response("internal error", { status: 500 }); }
+    }
   },
 };
 
@@ -2018,10 +2036,9 @@ async function reportAllowed(env, request, machine) {
   const token = bearerOf(request);
   if (!token) return false;
   // 管理员是读取/上报权限的超集，便于 WebUI 与运维直接补报。
-  if (isAdmin(request, env)) return true;
-  // 静态全局/旧密钥无需查 KV，先比对可省下无谓的 KV 读取。
+  if (anyTokenMatch(token, adminTokens(env))) return true;
+  // 静态全局上报密钥无需查 KV，先比对可省下无谓的 KV 读取。
   if (env.REPORT_TOKEN && checkToken(token, env.REPORT_TOKEN)) return true;
-  if (legacyAllowed(env) && env.TOKEN && checkToken(token, env.TOKEN)) return true;
   const hash = await env.SUBS.get(`tokenhash:${machine}`);
   if (hash && checkToken(await sha256Hex(token), hash)) return true;
   return false;
@@ -2298,7 +2315,7 @@ async function clearReport(request, env, machine) {
   ]);
   const manual = await preserveReportManual(env, machine, old, rawManual);
   const changed = !old || old.content !== "";
-  const hash = await sha256Hex("");
+  const hash = EMPTY_SHA256;
   const updatedAt = changed ? new Date().toISOString() : old.updated_at;
   if (changed) {
     // A tombstone prevents fallback to old sub:<machine> data. No token/manual/order is deleted.
@@ -2308,8 +2325,9 @@ async function clearReport(request, env, machine) {
 }
 
 async function getOne(env, machine, token, request) {
-  if (!readTokens(env).length) return missingConfig("READ_TOKEN");
-  if (!isReaderToken(token, env)) return unauthorized();
+  const tokens = readTokens(env);
+  if (!tokens.length) return missingConfig("READ_TOKEN");
+  if (!anyTokenMatch(token, tokens)) return unauthorized();
   if (!MACHINE_RE.test(machine)) return json({ ok: false, error: "invalid machine name" }, 400);
 
   const state = await loadMachineState(env, machine);
@@ -2364,8 +2382,9 @@ function disambiguateNodes(nodes) {
 }
 
 async function getAll(env, token, request) {
-  if (!readTokens(env).length) return missingConfig("READ_TOKEN");
-  if (!isReaderToken(token, env)) return unauthorized();
+  const tokens = readTokens(env);
+  if (!tokens.length) return missingConfig("READ_TOKEN");
+  if (!anyTokenMatch(token, tokens)) return unauthorized();
   const index = await loadMachineIndex(env);
   if (!index) return json({ ok: false, error: "machine index pagination incomplete" }, 503);
   const order = index.order;
@@ -2426,7 +2445,7 @@ async function putNodeConfig(request, env, machine) {
   for (const item of data.nodes) {
     if (!item || typeof item.link !== "string") return json({ ok: false, error: "each node needs link" }, 400);
     const link = item.link.trim();
-    if (!link || link.length > MAX_LINK || !cachedParseLink(link)) return json({ ok: false, error: "invalid node link: " + link.slice(0, 60) }, 400);
+    if (!link || link.length > MAX_LINK || !cachedParseLink(link)) return json({ ok: false, error: "invalid node link" }, 400);
     links.push(link);
     const name = typeof item.name === "string" ? item.name.trim() : "";
     if (!name.isWellFormed() || LINK_CONTROL_RE.test(name)) return json({ ok: false, error: "invalid node name" }, 400);
@@ -3366,8 +3385,8 @@ async function readLimitedText(request, limit, signal) {
   const cancel = () => { reader.cancel().catch(() => {}); };
   signal?.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
+  const chunks = [];
   let size = 0;
-  let text = "";
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -3378,10 +3397,12 @@ async function readLimitedText(request, limit, signal) {
         cancel();
         return { text: "", tooLarge: true };
       }
-      // Decode incrementally rather than retaining every binary chunk as well.
-      text += decoder.decode(value, { stream: true });
+      // Decode incrementally into chunks and join once: avoids quadratic string
+      // growth for large multi-chunk bodies while retaining no binary buffers.
+      chunks.push(decoder.decode(value, { stream: true }));
     }
-    return { text: text + decoder.decode(), tooLarge: false };
+    chunks.push(decoder.decode());
+    return { text: chunks.join(""), tooLarge: false };
   } catch (error) {
     cancel();
     throw error;

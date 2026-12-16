@@ -4,7 +4,7 @@
 
 > 解决临时隧道（如 `*.trycloudflare.com`）重启后域名变化、多机节点分散、以及不同代理客户端格式不兼容的问题。
 
-**v2.3.3** 修复旧版手工节点在空记录下的读取与保留、自动上报后的编辑冲突和同地区机器交错排序。Snell 转换保留显式 TCP Fast Open 设置。合并订阅减少排序、对象复制与 Base64 转码开销。详见 [升级说明与本地基准](./UPGRADE-v2.3.3.md)。
+**v2.3.4** 增加未捕获 KV/请求异常的固定 JSON 500 兜底，修复 API v2 列表在损坏或跨 key 记录下整页 500 的问题，并收紧 v2 节点名称的 Unicode 行分隔符校验。减少认证热路径重复解析、流式请求体分块拼接开销与清空上报时的空串摘要。详见 [升级说明与本地基准](./UPGRADE-v2.3.4.md)。
 
 **v2.3.2：** 按客户端 `User-Agent` 精确门控 Otter 协议节点下发——仅当 UA 为 **OTTO X**（如 `OTTO/0.1.1 (clash-meta)`、`OTTO X`、`OTTO-X`）时在订阅中完整下发 Otter 节点，其他代理客户端在 `clash` / `singbox` / `base64` / `links` 所有格式下默认自动过滤 Otter 节点（仍支持 `?otter=1` / `?otter=0` 显式调试覆盖）；同时完成多轮协议边界修复与 Worker 热路径性能优化。升级说明见 [UPGRADE-v2.3.2.md](./UPGRADE-v2.3.2.md)。
 
@@ -278,7 +278,7 @@ test/                   v1 兼容、KV 预算、流水线、远程抓取、v2 �
 worker.single.js        自包含单文件部署产物
 wrangler.toml           Wrangler 配置模板
 UPGRADE-v2.1.0.md       API v2 升级、能力边界与回滚文档
-UPGRADE-v2.3.3.md       当前版本的升级、回滚与基准说明
+UPGRADE-v2.3.4.md       当前版本的升级、回滚与基准说明
 ```
 
 ## License

@@ -744,3 +744,22 @@ test("chunked base64 encoding handles large multi-chunk Unicode subscriptions cl
   assert.equal(decoded.length, 300);
   assert.ok(decoded.some((l) => l.includes("#节点-299-高速线路")));
 });
+
+test("unhandled KV/request failures return a sanitized JSON 500 instead of leaking internals", async () => {
+  const env = makeEnv();
+  env.SUBS.list = async () => { throw new Error("kv-internal-secret Bearer " + ADMIN); };
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const response = await call(env, "GET", `/sub/all/${READ}`);
+    assert.equal(response.status, 500);
+    assert.match(response.headers.get("content-type"), /application\/json/);
+    assert.match(response.headers.get("cache-control"), /no-store/);
+    const body = await response.json();
+    assert.deepEqual(body, { ok: false, error: "internal_error" });
+    assert.equal(JSON.stringify(body).includes("kv-internal-secret"), false);
+    assert.equal((await call(env, "GET", "/health")).status, 200);
+  } finally {
+    console.error = original;
+  }
+});
